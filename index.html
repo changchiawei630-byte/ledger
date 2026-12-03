@@ -161,9 +161,10 @@ function shiftYm(ym,k){let[y,m]=ym.split('-').map(Number);m+=k;while(m<1){m+=12;
    2) 在 MIGRATIONS 加一個對應的函式，把舊資料轉成新格式
    舊備份檔匯入、或瀏覽器內的舊資料，都會自動依序升級，不會遺失。
    （儲存鍵 KEY 請勿更改，否則會讀不到既有資料）*/
-const APP_VERSION='1.7.2';   // 改版時同步修改 sw.js 的 VERSION，手機才會更新快取
-const SCHEMA_VERSION=2;
+const APP_VERSION='1.8.0';   // 改版時同步修改 sw.js 的 VERSION，手機才會更新快取
+const SCHEMA_VERSION=3;
 const CHANGELOG=[
+  ['1.8.0','證券戶：每人可設定多個證券戶，股票歸在證券戶底下；轉帳可選「繳貸款」並依繳款紀錄推進期數、利息計入支出；轉帳到證券戶可同時記錄買賣股票並自動更新持股'],
   ['1.7.2','單一帳戶／信用卡明細：在帳戶或信用卡頁點名稱，或在收支頁選帳戶，可看該帳戶本月或全部期間的進出與每筆後餘額'],
   ['1.7.1','股價線上更新：開啟 App 時自動抓台股（上市、上櫃、ETF）與美股最新收盤價，股票頁可手動「更新股價」'],
   ['1.7.0','對帳單／帳單可上傳截圖或照片（可多張），在裝置上辨識文字後匯入；帳戶、股票、貸款、信用卡、保險等清單可上下移動調整順序；總覽新增「各成員財產」比較與個別成員明細'],
@@ -188,6 +189,18 @@ const MIGRATIONS={
     s.stocks.forEach(x=>{x.currency=x.currency||'TWD'});
     s.txns.forEach(t=>{t.currency=t.currency||'TWD';if(t.cardId===undefined)t.cardId=''});
   },
+  // v2 → v3：新增「證券戶」。原本的股票依持有人各建一個證券戶（之後可改名、再新增）
+  2:s=>{
+    s.brokers=s.brokers||[];
+    const nm=id=>(s.members.find(m=>m.id===id)||{}).name||'家庭共同';
+    for(const st of s.stocks){
+      let b=s.brokers.find(b=>(b.memberId||'')===(st.memberId||''));
+      if(!b){b={id:'b'+Math.random().toString(36).slice(2,9),name:`${nm(st.memberId)}的證券戶`,memberId:st.memberId||'',settleId:''};s.brokers.push(b)}
+      st.brokerId=b.id;
+    }
+    // 只有一個證券戶時，舊的「股票投資」轉帳直接歸到這個證券戶
+    if(s.brokers.length===1)s.txns.forEach(t=>{if(t.accountId==='stock')t.accountId='broker:'+s.brokers[0].id;if(t.toAccountId==='stock')t.toAccountId='broker:'+s.brokers[0].id});
+  },
 };
 function migrate(s){
   let v=+s.version||1;   // 沒有 version 欄位的是 v1 舊資料（要在合併預設值之前讀）
@@ -199,10 +212,11 @@ function migrate(s){
 function defaultState(){return{
   version:SCHEMA_VERSION,
   members:[{id:'m1',name:'我',role:'本人'},{id:'m2',name:'太太',role:'配偶'},{id:'m3',name:'小孩',role:'子女'}],
-  accounts:[],assets:[],txns:[],stocks:[],loans:[],cards:[],insurance:[],budgets:{},
+  accounts:[],assets:[],txns:[],brokers:[],stocks:[],loans:[],cards:[],insurance:[],budgets:{},
   fx:{USD:32,JPY:0.21,EUR:35,CNY:4.4,HKD:4.1,AUD:21,GBP:41},meta:{}}}
 function load(){try{const raw=localStorage.getItem(KEY);if(raw){const s=JSON.parse(raw);if(s&&s.members)return migrate(s)}}catch(e){console.error(e);alert('讀取資料時發生問題：'+e.message)}return defaultState()}
-function save(){try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){alert('無法儲存到瀏覽器，請記得匯出備份')}}
+function save(){LC.clear();try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){alert('無法儲存到瀏覽器，請記得匯出備份')}}
+const LC=new Map();   // 貸款計算快取（save／render 時清除）
 let S=load();
 let tab='overview';
 let curYm=ymOf(todayStr());
@@ -210,8 +224,24 @@ let txFilter={member:'',type:'',account:'',range:'month'};   // account：帳戶
 
 const memberName=id=>S.members.find(m=>m.id===id)?.name||'家庭共同';
 const memberOpts=(allowAll=true)=>[...(allowAll?[['','家庭共同']]:[]),...S.members.map(m=>[m.id,m.name])];
-const accountOpts=()=>[['','（不指定）'],...S.accounts.map(a=>[a.id,a.name+'・'+memberName(a.memberId)]),['stock','📈 股票投資（賣股入帳：轉帳的轉出方）']];
-// 'stock' 是虛擬的「股票投資」對象：買股＝帳戶轉出到 stock，賣股＝stock 轉入帳戶（不算收支，持股市值另計）
+// 轉帳的特殊對象：'card:<id>' 繳卡費、'loan:<id>' 繳貸款、'broker:<id>' 證券戶（買股＝轉入證券戶、賣股＝從證券戶轉出）
+// 'stock' 是舊版未指定證券戶的「股票投資」（保留相容）
+const legacyStock=()=>!S.brokers.length||S.txns.some(t=>t.accountId==='stock'||t.toAccountId==='stock');
+const brokerLabel=b=>`${b.name}・${memberName(b.memberId)}`;
+const accountOpts=()=>[['','（不指定）'],...S.accounts.map(a=>[a.id,a.name+'・'+memberName(a.memberId)]),
+  ...S.brokers.map(b=>['broker:'+b.id,'📈 賣股票入帳：'+brokerLabel(b)]),...(legacyStock()?[['stock','📈 股票投資（未指定證券戶）']]:[])];
+const toAccountOpts=()=>[['','（請選擇）'],...S.accounts.map(a=>[a.id,a.name+'・'+memberName(a.memberId)+((a.currency||'TWD')!=='TWD'?'・'+a.currency:'')]),
+  ...S.cards.map(c=>['card:'+c.id,'💳 繳卡費：'+c.name]),...S.loans.map(l=>['loan:'+l.id,'🏛️ 繳貸款：'+l.name+'・'+memberName(l.memberId)]),
+  ...S.brokers.map(b=>['broker:'+b.id,'📈 買股票（轉入證券戶）：'+brokerLabel(b)]),...(legacyStock()?[['stock','📈 買股票（未指定證券戶）']]:[])];
+// 各種對象的顯示名稱
+function targetName(id){id=String(id||'');
+  if(id==='stock')return'📈股票投資';
+  const[p,x]=id.includes(':')?id.split(':'):['',id];
+  if(p==='card')return'💳'+(S.cards.find(c=>c.id===x)?.name||'');
+  if(p==='loan')return'🏛️'+(S.loans.find(l=>l.id===x)?.name||'');
+  if(p==='broker')return'📈'+(S.brokers.find(b=>b.id===x)?.name||'');
+  return S.accounts.find(a=>a.id===id)?.name||'';
+}
 
 /* ---------- 外幣 ---------- */
 const CURRENCIES=['TWD','USD','JPY','EUR','CNY','HKD','AUD','GBP','SGD','KRW','CAD','CHF','NZD','THB'];
@@ -250,22 +280,43 @@ function runningBalances(a){
   let b=+a.opening||0;const m=new Map();for(const t of L){b+=acctDelta(t,a);m.set(t.id,b)}
   return{map:m,order:idx};
 }
-const txOnAcct=(t,id)=>String(id).startsWith('card:')?(t.cardId===id.slice(5)||t.toAccountId===id):(t.accountId===id||t.toAccountId===id);
-function viewAcct(id){txFilter={member:'',type:'',account:id,range:'month'};tab='txns';render();scrollTo(0,0)}
+const txOnAcct=(t,id)=>String(id).startsWith('card:')?(t.cardId===id.slice(5)||t.toAccountId===id):(t.accountId===id||t.toAccountId===id);function viewAcct(id){txFilter={member:'',type:'',account:id,range:'month'};tab='txns';render();scrollTo(0,0)}
 const accountTWD=a=>accountBalance(a)*rate(a.currency);
+// 到某天為止應繳了幾期（依首次還款日每月一期）
+function loanDateK(l,d){
+  if(!l.start)return 0;const s=new Date(l.start),t=d?new Date(d):new Date();
+  return(t.getFullYear()-s.getFullYear())*12+(t.getMonth()-s.getMonth())+(t.getDate()>=s.getDate()?1:0);
+}
+const loanPays=l=>S.txns.filter(t=>t.type==='transfer'&&t.toAccountId==='loan:'+l.id).sort((a,b)=>a.date.localeCompare(b.date));
+// 有「繳貸款」轉帳紀錄時：期數＝記錄前已繳期數＋繳款筆數，剩餘本金依實際繳款金額逐筆扣（先扣利息再扣本金，提前還款也會反映）
+// 沒有繳款紀錄時：依首次還款日自動推算
 function loanCalc(l){
+  if(LC.has(l))return LC.get(l);
   const P=+l.principal||0,n=Math.round((+l.years||0)*12),r=(+l.rate||0)/100/12;
   const pmt=n?(r?P*r/(1-Math.pow(1+r,-n)):P/n):0;
-  let k=0;if(l.start){const s=new Date(l.start),t=new Date();k=(t.getFullYear()-s.getFullYear())*12+(t.getMonth()-s.getMonth())+(t.getDate()>=s.getDate()?1:0)}
-  k=Math.max(0,Math.min(n,k));
-  const rem=r?P*Math.pow(1+r,k)-pmt*(Math.pow(1+r,k)-1)/r:P-pmt*k;
-  return{pmt,n,k,rem:Math.max(0,rem),interestTotal:pmt*n-P};
+  const remAt=k=>Math.max(0,r?P*Math.pow(1+r,k)-pmt*(Math.pow(1+r,k)-1)/r:P-pmt*k);
+  const pays=loanPays(l);let k,rem,interest={},byPay=false,base=0;
+  if(!pays.length){k=Math.max(0,Math.min(n,loanDateK(l)));rem=remAt(k)}
+  else{
+    byPay=true;
+    const d0=new Date(pays[0].date);d0.setDate(d0.getDate()-1);
+    base=l.paidBefore!==''&&l.paidBefore!=null&&isFinite(+l.paidBefore)?+l.paidBefore:Math.max(0,Math.min(n,loanDateK(l,d0)));
+    let bal=remAt(base);
+    for(const p of pays){const amt=toAmt(p),int=Math.min(amt,bal*r);interest[p.id]=int;bal=Math.max(0,bal-(amt-int))}
+    k=Math.min(n,base+pays.length);rem=bal;
+  }
+  const out={pmt,n,k,rem,interestTotal:pmt*n-P,byPay,base,interest,paid:pays.length};
+  LC.set(l,out);return out;
 }
+// 繳貸款轉帳裡的利息部分（計入支出）
+function loanInterest(t){const id=String(t.toAccountId||'');if(t.type!=='transfer'||!id.startsWith('loan:'))return 0;
+  const l=S.loans.find(x=>'loan:'+x.id===id);return l?(loanCalc(l).interest[t.id]||0):0}
 const stockMV=s=>(+s.shares||0)*(+s.price||0)*rate(s.currency);     // 台幣
 const stockCost=s=>(+s.shares||0)*(+s.cost||0)*rate(s.currency);
 function monthTx(ym){return S.txns.filter(t=>ymOf(t.date)===ym)}
 // 轉帳不是收入也不是支出；手續費算支出
-function sumType(list,type){return list.reduce((s,t)=>s+(t.type===type?twd(t):(type==='expense'&&t.type==='transfer'?(+t.fee||0)*rate(acctCur(t.accountId)):0)),0)}
+// 繳貸款的利息部分也算支出（本金部分是還債，不算支出）
+function sumType(list,type){return list.reduce((s,t)=>s+(t.type===type?twd(t):(type==='expense'&&t.type==='transfer'?(+t.fee||0)*rate(acctCur(t.accountId))+loanInterest(t):0)),0)}
 function avgMonthly(type,ym,n=3){
   let tot=0,c=0;for(let i=0;i<n;i++){const l=monthTx(shiftYm(ym,-i));if(l.length){tot+=sumType(l,type);c++}}return c?tot/c:0;
 }
@@ -337,7 +388,11 @@ const ENT={
       {k:'date',l:'日期',t:'date',req:1},
       {k:'type',l:'類型',t:'select',opts:()=>[['expense','支出'],['income','收入'],['transfer','轉帳（帳戶互轉／繳卡費／換匯）']]},
       {k:'accountId',l:'帳戶（會自動影響餘額）',lt:'轉出帳戶',t:'select',opts:accountOpts},
-      {k:'toAccountId',l:'轉入帳戶／繳哪張卡',t:'select',when:['transfer'],opts:()=>[['','（請選擇）'],...S.accounts.map(a=>[a.id,a.name+'・'+memberName(a.memberId)+((a.currency||'TWD')!=='TWD'?'・'+a.currency:'')]),...S.cards.map(c=>['card:'+c.id,'💳 繳卡費：'+c.name]),['stock','📈 買股票（轉入證券投資）']]},
+      {k:'toAccountId',l:'轉入帳戶／繳卡費／繳貸款／證券戶',t:'select',when:['transfer'],opts:toAccountOpts},
+      // 轉入或轉出「證券戶」時：填股票代號與股數，會自動更新該證券戶的持股
+      {k:'stkSymbol',l:'📈 股票代號（填了會自動更新持股；空白＝只記交割款）',t:'text',list:'stkList',when:['transfer'],show:F=>isBrokerT(F)},
+      {k:'stkShares',l:'股數',t:'number',when:['transfer'],show:F=>isBrokerT(F)},
+      {k:'stkPrice',l:'成交價（每股，原幣；空白＝金額÷股數）',t:'number',when:['transfer'],show:F=>isBrokerT(F)},
       {k:'currency',l:'幣別',t:'select',when:['expense','income'],opts:curOpts},
       {k:'amount',l:'金額',lt:'轉出金額（轉出帳戶幣別）',t:'number',req:1},
       {k:'rate',l:'匯率（外幣才需要，空白＝用設定中的匯率）',t:'number',when:['expense','income']},
@@ -349,13 +404,17 @@ const ENT={
       {k:'note',l:'備註',t:'text'}],
     defaults:()=>({date:todayStr(),type:'expense',currency:'TWD',memberId:S.members[0]?.id||''}),
     validate:o=>{
-      if(o.type!=='transfer'&&o.accountId==='stock')return'「股票投資」只能用在轉帳';
+      if(o.type!=='transfer'&&(o.accountId==='stock'||String(o.accountId).startsWith('broker:')))return'「證券戶／股票投資」只能用在轉帳（買股＝轉入證券戶、賣股＝從證券戶轉出）';
       if(o.type==='transfer'){
         if(!o.accountId)return'請選擇轉出帳戶';
         if(!o.toAccountId)return'請選擇轉入帳戶或要繳的卡';
         if(o.toAccountId===o.accountId)return'轉出與轉入不能是同一個帳戶';
+        if(String(o.accountId).startsWith('loan:'))return'貸款不能當轉出方';
         o.category='轉帳';o.currency=acctCur(o.accountId);o.cardId='';
-      }else{o.toAccountId='';o.toAmount='';o.fee=''}
+        const bk=String(o.toAccountId).startsWith('broker:')||String(o.accountId).startsWith('broker:');
+        if(!bk||!o.stkSymbol){o.stkSymbol='';o.stkShares='';o.stkPrice=''}
+        else{o.stkSymbol=o.stkSymbol.toUpperCase().replace(/\s.*$/,'');if(!(+o.stkShares>0))return'請填買賣的股數'}
+      }else{o.toAccountId='';o.toAmount='';o.fee='';o.stkSymbol='';o.stkShares='';o.stkPrice=''}
       if(o.currency!=='TWD'&&!o.rate&&!rate(o.currency))return`尚未設定 ${o.currency} 匯率，請填匯率或到「設定」設定`;
     },
     afterSave:o=>{  // 繳卡費：轉入目標是信用卡
@@ -380,14 +439,23 @@ const ENT={
       {k:'memberId',l:'所有人',t:'select',opts:()=>memberOpts()},
       {k:'value',l:'目前估值',t:'number',req:1}],
     cols:[['名稱',a=>esc(a.name)],['類型',a=>`<span class="tag">${esc(a.kind)}</span>`],['所有人',a=>esc(memberName(a.memberId))],['估值',a=>money(+a.value||0),1]]},
-  stocks:{title:'股票 / ETF',fields:[
+  brokers:{title:'證券戶',fields:[
+      {k:'name',l:'證券戶名稱（例：富邦證券 敦南）',t:'text',req:1},
       {k:'memberId',l:'持有人',t:'select',opts:()=>memberOpts()},
+      {k:'settleId',l:'交割銀行帳戶（買賣股票的錢從這裡進出）',t:'select',opts:()=>[['','（不指定）'],...S.accounts.map(a=>[a.id,a.name+'・'+memberName(a.memberId)])]},
+      {k:'note',l:'備註（例：帳號末四碼）',t:'text'}],
+    defaults:()=>({memberId:S.members[0]?.id||''}),
+    afterSave:o=>{S.brokers.forEach(b=>S.stocks.filter(s=>s.brokerId===b.id).forEach(s=>s.memberId=b.memberId||''));if(document.getElementById('stm')?.open){if(!S.brokers.some(b=>b.id===STM.brokerId))stmBroker(S.brokers[S.brokers.length-1].id,true);setTimeout(renderStm)}},
+    cols:[['名稱',b=>esc(b.name)]]},
+  stocks:{title:'股票 / ETF',fields:[
+      {k:'brokerId',l:'證券戶',t:'select',opts:()=>S.brokers.map(b=>[b.id,brokerLabel(b)])},
       {k:'symbol',l:'代號',t:'text',req:1},{k:'name',l:'名稱',t:'text'},
       {k:'currency',l:'計價幣別（美股選 USD）',t:'select',opts:curOpts},
       {k:'shares',l:'股數',t:'number',req:1},{k:'cost',l:'平均成本（每股，原幣）',t:'number',req:1},
       {k:'price',l:'目前股價（原幣）',t:'number',req:1},{k:'dps',l:'每股年配息（估，原幣）',t:'number'}],
-    defaults:()=>({currency:'TWD'}),
-    cols:[['持有人',s=>esc(memberName(s.memberId))],['股票',s=>`<b>${esc(s.symbol)}</b> ${esc(s.name)}${(s.currency||'TWD')!=='TWD'?` <span class="tag">${esc(s.currency)}</span>`:''}`],
+    defaults:()=>({currency:'TWD',brokerId:S.brokers[0]?.id||''}),
+    validate:o=>{const b=S.brokers.find(b=>b.id===o.brokerId);if(!b)return'請先新增證券戶';o.memberId=b.memberId||'';o.symbol=o.symbol.toUpperCase()},
+    cols:[['股票',s=>`<b>${esc(s.symbol)}</b> ${esc(s.name)}${(s.currency||'TWD')!=='TWD'?` <span class="tag">${esc(s.currency)}</span>`:''}`],
       ['股數',s=>(+s.shares).toLocaleString(),1],['成本',s=>(+s.cost).toLocaleString(),1],['現價',s=>(+s.price).toLocaleString()+(s.priceDate?`<div class="muted" style="font-size:11px">${esc(s.priceDate.slice(5).replace('-','/'))}</div>`:''),1],
       ['市值',s=>money(stockMV(s)),1],
       ['損益',s=>{const p=stockMV(s)-stockCost(s),r=stockCost(s)?p/stockCost(s):0;return`<span class="${p>=0?'pos':'neg'}">${money(p)} (${pct(r)})</span>`},1],
@@ -397,10 +465,11 @@ const ENT={
       {k:'kind',l:'類型',t:'select',opts:()=>['房貸','車貸','信貸','學貸','其他'].map(x=>[x,x])},
       {k:'memberId',l:'借款人',t:'select',opts:()=>memberOpts()},
       {k:'principal',l:'貸款本金',t:'number',req:1},{k:'rate',l:'年利率 %',t:'number',req:1},
-      {k:'years',l:'年限（年）',t:'number',req:1},{k:'start',l:'首次還款日',t:'date',req:1}],
-    cols:[['名稱',l=>`${esc(l.name)} <span class="tag">${esc(l.kind)}</span>`],['借款人',l=>esc(memberName(l.memberId))],
+      {k:'years',l:'年限（年）',t:'number',req:1},{k:'start',l:'首次還款日',t:'date',req:1},
+      {k:'paidBefore',l:'開始在 App 記錄繳款前已繳幾期（空白＝依首次還款日自動推算）',t:'number'}],
+    cols:[['名稱',l=>`<a href="javascript:void 0" class="acl" onclick="viewAcct('loan:${l.id}')" title="查看繳款紀錄">${esc(l.name)} <span class="muted" style="font-size:12px">明細 ›</span></a> <span class="tag">${esc(l.kind)}</span>`],['借款人',l=>esc(memberName(l.memberId))],
       ['本金',l=>money(+l.principal),1],['利率',l=>(+l.rate).toFixed(2)+'%',1],['月付',l=>money(loanCalc(l).pmt),1],
-      ['進度',l=>{const c=loanCalc(l);return`${c.k}/${c.n} 期<div class="bar" style="width:90px"><i style="width:${c.n?c.k/c.n*100:0}%"></i></div>`}],
+      ['進度',l=>{const c=loanCalc(l);return`${c.k}/${c.n} 期<div class="bar" style="width:90px"><i style="width:${c.n?c.k/c.n*100:0}%"></i></div><div class="muted" style="font-size:11px">${c.byPay?`依繳款紀錄（${c.paid} 筆）`:'依日期推算'}</div>`}],
       ['剩餘本金',l=>money(loanCalc(l).rem),1],['總利息',l=>money(loanCalc(l).interestTotal),1]]},
   cards:{title:'信用卡',fields:[
       {k:'name',l:'卡片名稱',t:'text',req:1},{k:'memberId',l:'持卡人',t:'select',opts:()=>memberOpts()},
@@ -427,8 +496,45 @@ const ENT={
 
 /* ---------- 表單 ---------- */
 const dlg=document.getElementById('dlg'),form=document.getElementById('dlgForm');
-function openForm(ent,id){
-  const cfg=ENT[ent];const rec=id?S[ent].find(x=>x.id===id):{...(cfg.defaults?cfg.defaults():{})};
+const isBrokerT=F=>String(F.toAccountId?.value||'').startsWith('broker:')||String(F.accountId?.value||'').startsWith('broker:');
+/* ---- 經由轉帳買賣股票：更新／還原證券戶持股 ----
+   t.trade 記錄已套用的內容，編輯或刪除這筆轉帳時會先還原再重新套用 */
+function tradeFromTxn(t){
+  if(t.type!=='transfer'||!t.stkSymbol||!(+t.stkShares>0))return null;
+  const to=String(t.toAccountId),fr=String(t.accountId);
+  const side=to.startsWith('broker:')?'buy':fr.startsWith('broker:')?'sell':'';if(!side)return null;
+  const brokerId=(side==='buy'?to:fr).slice(7);
+  const sym=t.stkSymbol;const ex=S.stocks.find(s=>s.brokerId===brokerId&&s.symbol===sym);
+  const cur=ex?(ex.currency||'TWD'):(/^[A-Z]/.test(sym)?'USD':'TWD');
+  // 買進：付出的錢（含手續費）＝成本；賣出：收到的錢
+  const money0=side==='buy'?conv(+t.amount||0,acctCur(t.accountId),cur):conv(toAmt(t),acctCur(t.toAccountId),cur);
+  const shares=+t.stkShares;
+  return{brokerId,symbol:sym,side,shares,total:money0,price:+t.stkPrice||money0/shares,cur};
+}
+function applyTrade(tr,dir){   // dir=1 套用、-1 還原
+  const b=S.brokers.find(b=>b.id===tr.brokerId);
+  let h=S.stocks.find(s=>s.brokerId===tr.brokerId&&s.symbol===tr.symbol);
+  if(dir<0&&tr.noop)return;   // 當初賣的是沒有持股的股票，沒有動到持股
+  const isBuy=(tr.side==='buy')===(dir>0);
+  if(isBuy){
+    const q=tr.side==='sell'?(tr.q??tr.shares):tr.shares;
+    if(!h){const nm=Object.keys(TW_CODES).find(k=>TW_CODES[k]===tr.symbol)||'';
+      h={id:uid(),brokerId:tr.brokerId,memberId:b?.memberId||'',symbol:tr.symbol,name:nm,currency:tr.cur,shares:0,cost:tr.cost||0,price:tr.price,dps:''};S.stocks.push(h)}
+    const ns=(+h.shares||0)+q;
+    if(tr.side==='buy')h.cost=((+h.shares||0)*(+h.cost||0)+tr.total)/ns;   // 買進：攤入成本；還原賣出：成本不變
+    h.shares=ns;
+  }else{
+    if(!h){if(dir>0)tr.noop=true;return}
+    const q=Math.min(tr.shares,+h.shares||0),rest=(+h.shares||0)-q;
+    if(tr.side==='buy'&&rest>0){const v=Math.max(0,((+h.shares||0)*(+h.cost||0)-tr.total)/rest);h.cost=Math.abs(v-Math.round(v*1e4)/1e4)<1e-6?Math.round(v*1e4)/1e4:v}   // 還原買進
+    if(tr.side==='sell'){tr.cost=+h.cost||0;tr.q=q}   // 記住賣出時的成本與實際賣出股數，還原時用
+    h.shares=rest;if(rest<=0)S.stocks=S.stocks.filter(s=>s!==h);
+  }
+  if(dir>0&&h&&tr.price&&S.stocks.includes(h)&&!h.priceDate)h.price=+tr.price.toFixed(4);
+}
+function openForm(ent,id,preset){
+  const cfg=ENT[ent];const rec=id?S[ent].find(x=>x.id===id):{...(cfg.defaults?cfg.defaults():{}),...(preset||{})};
+  if(ent==='stocks'&&!S.brokers.length){if(confirm('要先新增一個「證券戶」，股票才能歸在證券戶底下。現在新增？'))openForm('brokers');return}
   const f=cfg.fields.map(fd=>{
     const v=rec[fd.k]??'';const lb=`<span data-lbl>${fd.l}</span>`;
     if(fd.t==='select')return`<label class="f" data-k="${fd.k}">${lb}<select name="${fd.k}">${fd.opts().map(([ov,ol])=>`<option value="${esc(ov)}" ${String(ov)===String(v)?'selected':''}>${esc(ol)}</option>`).join('')}</select></label>`;
@@ -437,25 +543,30 @@ function openForm(ent,id){
   }).join('');
   form.innerHTML=`<h3>${id?'編輯':'新增'}${cfg.title}</h3>${f}
     <datalist id="catList">${[...EXP_CATS,...INC_CATS].map(c=>`<option value="${c}">`).join('')}</datalist>
+    <datalist id="stkList">${[...new Map(S.stocks.map(s=>[s.symbol,s.name])).entries()].map(([k,n])=>`<option value="${esc(k)}">${esc(n||'')}</option>`).join('')}</datalist>
     <div class="row" style="margin-top:6px">${id?`<button type="button" class="danger btn" onclick="delRec('${ent}','${id}')">刪除</button>`:''}<span class="sp"></span>
     <button type="button" class="btn ghost" onclick="dlg.close()">取消</button><button class="btn" value="ok">儲存</button></div>`;
   // 依「類型」顯示／隱藏欄位（例：轉帳時才顯示轉入帳戶）
   const sync=()=>{
     const ty=form.elements.type?.value;
     for(const fd of cfg.fields){
-      const box=form.querySelector(`[data-k="${fd.k}"]`);const show=!fd.when||fd.when.includes(ty);
+      const box=form.querySelector(`[data-k="${fd.k}"]`);const show=(!fd.when||fd.when.includes(ty))&&(!fd.show||fd.show(form.elements));
       box.style.display=show?'':'none';
       const el=form.elements[fd.k];if(fd.req&&el.type!=='checkbox')el.required=show;
       if(fd.lt)box.querySelector('[data-lbl]').textContent=ty==='transfer'?fd.lt:fd.l;
     }
   };
-  if(form.elements.type)form.elements.type.onchange=sync;sync();
+  if(form.elements.type)form.elements.type.onchange=sync;
+  if(ent==='txns'){form.elements.accountId.onchange=sync;form.elements.toAccountId.onchange=sync}
+  sync();
   form.onsubmit=e=>{
     e.preventDefault();
     const out={};
     for(const fd of cfg.fields){const el=form.elements[fd.k];out[fd.k]=fd.t==='checkbox'?el.checked:fd.t==='number'?(el.value===''?'':+el.value):el.value.trim()}
     const err=cfg.validate&&cfg.validate(out);if(err)return alert(err);
-    if(id)Object.assign(rec,out);else S[ent].push({id:uid(),...out});
+    if(ent==='txns'&&id&&rec.trade){applyTrade(rec.trade,-1);rec.trade=null}   // 先還原舊的買賣
+    let saved;if(id){Object.assign(rec,out);saved=rec}else{saved={id:uid(),...out};S[ent].push(saved)}
+    if(ent==='txns'){const tr=tradeFromTxn(saved);if(tr){applyTrade(tr,1);saved.trade=tr}else saved.trade=null}
     cfg.afterSave&&cfg.afterSave(out);
     if(ent==='txns'&&out.date)curYm=ymOf(out.date);
     save();dlg.close();render();
@@ -464,7 +575,10 @@ function openForm(ent,id){
 }
 function delRec(ent,id){
   if(ent==='members'&&S.members.length<=1)return alert('至少保留一位成員');
-  if(!confirm('確定刪除？'))return;
+  if(ent==='brokers'&&S.stocks.some(s=>s.brokerId===id))return alert('這個證券戶底下還有股票，請先刪除或把股票改到其他證券戶');
+  const r0=S[ent].find(x=>x.id===id);
+  if(!confirm(ent==='txns'&&r0?.trade?'確定刪除？這筆的股票買賣也會從持股中還原。':'確定刪除？'))return;
+  if(ent==='txns'&&r0?.trade)applyTrade(r0.trade,-1);
   S[ent]=S[ent].filter(x=>x.id!==id);save();dlg.close();render();
 }
 function togglePaid(id){const c=S.cards.find(x=>x.id===id);c.paid=!c.paid;save();render()}
@@ -480,7 +594,9 @@ function table(ent,rows){
 }
 // 上下移動調整順序（帳戶、股票、貸款、信用卡、保險、資產、成員；下拉選單也會照這個順序）
 function moveRec(ent,id,d){
-  const L=S[ent],i=L.findIndex(x=>x.id===id),j=i+d;if(i<0||j<0||j>=L.length)return;
+  const L=S[ent],i=L.findIndex(x=>x.id===id);if(i<0)return;
+  let j=i+d;if(ent==='stocks')while(j>=0&&j<L.length&&L[j].brokerId!==L[i].brokerId)j+=d;   // 股票只在同一個證券戶裡移動
+  if(j<0||j>=L.length)return;
   [L[i],L[j]]=[L[j],L[i]];save();render();
 }
 function section(ent,summary=''){
@@ -593,6 +709,7 @@ const VIEWS={
   overview(){
     const T=totals(),l=monthTx(curYm),inc=sumType(l,'income'),exp=sumType(l,'expense');
     const cats={};l.filter(t=>t.type==='expense').forEach(t=>cats[t.category]=(cats[t.category]||0)+twd(t));
+    l.forEach(t=>{const i=loanInterest(t);if(i)cats['貸款利息']=(cats['貸款利息']||0)+i});
     let ci=Object.entries(cats).map(([k,v])=>({k,v})).sort((a,b)=>b.v-a.v);
     if(ci.length>9){const rest=ci.slice(8).reduce((s,x)=>s+x.v,0);ci=[...ci.slice(0,8),{k:'其他（合併）',v:rest}]}
     const byMem=[...S.members.map(m=>({k:m.name,id:m.id})),{k:'家庭共同',id:''}].map(m=>({k:m.k,v:l.filter(t=>t.type==='expense'&&(t.memberId||'')===m.id).reduce((s,t)=>s+twd(t),0)})).filter(x=>x.v>0);
@@ -624,8 +741,9 @@ const VIEWS={
     // 選成員時：該成員記的、或動到該成員帳戶／信用卡的都列出（含被轉入的一方）
     const fm=txFilter.member===''?null:txFilter.member==='_'?'':txFilter.member;
     // 單一帳戶／信用卡明細
-    const fa=txFilter.account||'';const isCardF=fa.startsWith('card:');
-    const A=fa&&!isCardF?S.accounts.find(a=>a.id===fa):null,C=isCardF?S.cards.find(c=>'card:'+c.id===fa):null;
+    const fa=txFilter.account||'';const pre=fa.includes(':')?fa.split(':')[0]:'';
+    const A=fa&&!pre?S.accounts.find(a=>a.id===fa):null;
+    const C=pre==='card'?S.cards.find(c=>'card:'+c.id===fa):pre==='loan'?S.loans.find(c=>'loan:'+c.id===fa):pre==='broker'?S.brokers.find(c=>'broker:'+c.id===fa):null;
     if(fa&&!A&&!C)txFilter.account='';
     const allTime=(A||C)&&txFilter.range==='all';
     let l=allTime?[...S.txns]:monthTx(curYm);
@@ -638,24 +756,32 @@ const VIEWS={
     const acur=A?(A.currency||'TWD'):'TWD';
     let acctHead='';
     if(A||C){
-      const dl=l.map(t=>A?acctDelta(t,A):(t.cardId===C.id?(t.type==='income'?twd(t):-twd(t)):toAmt(t)));
+      // 正數＝流入這個對象（存入、繳卡費、繳貸款、買股票轉入證券戶）
+      const dl=l.map(t=>A?acctDelta(t,A):pre==='card'&&t.cardId===C.id?(t.type==='income'?twd(t):-twd(t)):t.toAccountId===fa?toAmt(t):-(+t.amount||0));
       const inS=dl.filter(v=>v>0).reduce((s,v)=>s+v,0),outS=dl.filter(v=>v<0).reduce((s,v)=>s-v,0);
-      const period=allTime?'全部期間':`${curYm}`;
-      acctHead=`<div class="card" style="margin-bottom:12px;padding:12px;background:var(--accent-soft)"><div class="row"><b style="font-size:16px">${A?'🏦':'💳'} ${esc(A?A.name:C.name)}</b>
+      const icon=A?'🏦':{card:'💳',loan:'🏛️',broker:'📈'}[pre];
+      let info='';
+      if(A)info=`<span>期初餘額 <b>${fmtCur(+A.opening||0,acur)}</b></span>${!allTime?`<span>${curYm} 月初 <b>${fmtCur(accountBalance(A,shiftYm(curYm,-1)+'-31'),acur)}</b></span>`:''}
+          <span class="pos">存入／轉入 ${fmtCur(inS,acur)}</span><span class="neg">支出／轉出 ${fmtCur(outS,acur)}</span><span class="sp"></span><span>目前餘額 <b style="font-size:16px">${fmtCur(accountBalance(A),acur)}</b></span>`;
+      else if(pre==='card')info=`<span>本期帳單 <b>${money(+C.bill||0)}</b>${C.paid?'（已繳）':''}</span><span class="pos">退款／繳款 ${money(inS)}</span><span class="neg">刷卡消費 ${money(outS)}</span>`;
+      else if(pre==='loan'){const c=loanCalc(C);const int=l.reduce((s,t)=>s+loanInterest(t),0);
+        info=`<span>已繳 <b>${c.k}／${c.n}</b> 期${c.byPay?'（依繳款紀錄）':''}</span><span>月付 ${money(c.pmt)}</span><span class="pos">繳款 ${money(inS)}</span><span class="neg">其中利息 ${money(int)}</span><span class="sp"></span><span>剩餘本金 <b style="font-size:16px">${money(c.rem)}</b></span>`}
+      else{const st=S.stocks.filter(s=>s.brokerId===C.id),mv=st.reduce((s,x)=>s+stockMV(x),0),co=st.reduce((s,x)=>s+stockCost(x),0);
+        info=`<span>交割帳戶 ${esc(S.accounts.find(a=>a.id===C.settleId)?.name||'未指定')}</span><span class="neg">買進（轉入）${money(inS)}</span><span class="pos">賣出（轉出）${money(outS)}</span><span class="sp"></span><span>持股市值 <b style="font-size:16px">${money(mv)}</b> <span class="${mv-co>=0?'pos':'neg'}">${money(mv-co)}</span></span>`}
+      acctHead=`<div class="card" style="margin-bottom:12px;padding:12px;background:var(--accent-soft)"><div class="row"><b style="font-size:16px">${icon} ${esc((A||C).name)}</b>
         <span class="muted">${esc(memberName((A||C).memberId))}${A?`・${esc(A.type||'')}${acur!=='TWD'?'・'+acur:''}`:''}</span><span class="sp"></span>
         <div class="seg" style="margin:0">${[['month','本月'],['all','全部期間']].map(([v,n])=>`<button type="button" class="${(txFilter.range||'month')===v?'on':''}" onclick="txFilter.range='${v}';render()">${n}</button>`).join('')}</div>
         <button class="btn ghost mini" onclick="txFilter.account='';render()">✕ 看全部帳戶</button></div>
-        <div class="row" style="margin-top:8px;font-size:14px">${A?`<span>期初餘額 <b>${fmtCur(+A.opening||0,acur)}</b></span>${!allTime?`<span>${curYm} 月初 <b>${fmtCur(accountBalance(A,shiftYm(curYm,-1)+'-31'),acur)}</b></span>`:''}`:`<span>本期帳單 <b>${money(+C.bill||0)}</b>${C.paid?'（已繳）':''}</span>`}
-          <span class="pos">${A?'存入／轉入':'退款／繳款'} ${A?fmtCur(inS,acur):money(inS)}</span><span class="neg">${A?'支出／轉出':'刷卡消費'} ${A?fmtCur(outS,acur):money(outS)}</span>
-          ${A?`<span class="sp"></span><span>目前餘額 <b style="font-size:16px">${fmtCur(accountBalance(A),acur)}</b></span>`:''}</div></div>`;
+        <div class="row" style="margin-top:8px;font-size:14px">${info}</div></div>`;
     }
     const inc=sumType(l,'income'),exp=sumType(l,'expense'),trN=l.filter(t=>t.type==='transfer').length;
-    const acName=id=>id==='stock'?'📈股票投資':String(id||'').startsWith('card:')?'💳'+(S.cards.find(c=>'card:'+c.id===id)?.name||''):(S.accounts.find(a=>a.id===id)?.name||'');
+    const acName=targetName;
     const amtCell=t=>{
       if(t.type==='transfer'){const fc=acctCur(t.accountId),tc=String(t.toAccountId).startsWith('card:')?'TWD':acctCur(t.toAccountId);
         let dir='';if(fm!==null){const fi=idOwner(t.accountId)===fm,ti=idOwner(t.toAccountId)===fm;
           if(ti&&!fi)dir='<div class="pos" style="font-size:12px">轉入</div>';else if(fi&&!ti)dir='<div class="neg" style="font-size:12px">轉出</div>'}
-        return`<td class="n">${dir}${fmtCur(+t.amount,fc)}${fc!==tc?`<div class="muted" style="font-size:12px">→ ${fmtCur(toAmt(t),tc)}</div>`:''}${+t.fee?`<div class="muted" style="font-size:12px">手續費 ${fmtCur(+t.fee,fc)}</div>`:''}</td>`}
+        const li=loanInterest(t);
+        return`<td class="n">${dir}${fmtCur(+t.amount,fc)}${fc!==tc?`<div class="muted" style="font-size:12px">→ ${fmtCur(toAmt(t),tc)}</div>`:''}${+t.fee?`<div class="muted" style="font-size:12px">手續費 ${fmtCur(+t.fee,fc)}</div>`:''}${li?`<div class="muted" style="font-size:12px">其中利息 ${money(li)}（計入支出）</div>`:''}${t.trade?`<div class="muted" style="font-size:12px">${t.trade.side==='buy'?'買進':'賣出'} ${esc(t.trade.symbol)} ${(+t.trade.shares).toLocaleString()} 股</div>`:''}</td>`}
       const v=t.type==='income'?twd(t):-twd(t);const fx=(t.currency||'TWD')!=='TWD';
       return`<td class="n ${v>=0?'pos':'neg'}">${v>0?'+':''}${money(v)}${fx?`<div class="muted" style="font-size:12px">${fmtCur(+t.amount,t.currency)} @${txRate(t)}</div>`:''}</td>`};
     const amtCell0=amtCell;
@@ -664,7 +790,7 @@ const VIEWS={
     return`<div class="card"><div class="row" style="margin-bottom:12px"><h3 style="margin:0">${allTime?'全部期間':curYm} ${A||C?'帳戶明細':'收支明細'}</h3>
       <select onchange="txFilter.account=this.value;txFilter.range='month';render()" title="帳戶"><option value="">全部帳戶</option>
         <optgroup label="帳戶">${S.accounts.map(a=>`<option value="${a.id}" ${fa===a.id?'selected':''}>${esc(a.name)}</option>`).join('')}</optgroup>
-        ${S.cards.length?`<optgroup label="信用卡">${S.cards.map(c=>`<option value="card:${c.id}" ${fa==='card:'+c.id?'selected':''}>💳 ${esc(c.name)}</option>`).join('')}</optgroup>`:''}</select>
+        ${[['card','信用卡','💳',S.cards],['loan','貸款','🏛️',S.loans],['broker','證券戶','📈',S.brokers]].map(([p,lb,ic,L])=>L.length?`<optgroup label="${lb}">${L.map(c=>`<option value="${p}:${c.id}" ${fa===p+':'+c.id?'selected':''}>${ic} ${esc(c.name)}</option>`).join('')}</optgroup>`:'').join('')}</select>
       <select onchange="txFilter.member=this.value;render()"><option value="">全部成員</option>${S.members.map(m=>`<option value="${m.id}" ${txFilter.member===m.id?'selected':''}>${esc(m.name)}</option>`).join('')}<option value="_" ${txFilter.member==='_'?'selected':''}>家庭共同</option></select>
       <select onchange="txFilter.type=this.value;render()">${[['','全部類型'],['expense','支出'],['income','收入'],['transfer','轉帳']].map(([v,n])=>`<option value="${v}" ${txFilter.type===v?'selected':''}>${n}</option>`).join('')}</select>
       <span class="sp"></span><span class="pos">收入 ${money(inc)}</span><span class="neg">支出 ${money(exp)}</span>${trN?`<span class="muted">轉帳 ${trN} 筆${fm!==null?(()=>{let i=0,o=0;l.filter(t=>t.type==='transfer').forEach(t=>{const fi=idOwner(t.accountId)===fm,ti=idOwner(t.toAccountId)===fm;
@@ -683,13 +809,29 @@ const VIEWS={
     ${section('assets',`<p class="muted">房屋、汽車等資產估值合計 <b>${money(T.other)}</b>，會計入家庭淨資產。</p>`)}</div>`},
   stocks(){const mv=S.stocks.reduce((s,x)=>s+stockMV(x),0),c=S.stocks.reduce((s,x)=>s+stockCost(x),0);
     const pu=S.meta.priceUpdated?new Date(S.meta.priceUpdated).toLocaleString('zh-TW',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'';
-    return section('stocks',`<div class="row" style="margin-bottom:10px"><p class="muted" style="margin:0;flex:1">總市值 <b>${money(mv)}</b>・總成本 ${money(c)}・未實現損益 <b class="${mv-c>=0?'pos':'neg'}">${money(mv-c)} (${pct(c?(mv-c)/c:0)})</b></p>
-      <button class="btn ghost" onclick="openStm('hold')">📈 匯入證券庫存</button><button class="btn ghost" onclick="openStm('trade')">📑 匯入交易明細</button></div>
+    // 每個證券戶一張卡片，底下是該證券戶的股票
+    const orphan=S.stocks.filter(s=>!S.brokers.some(b=>b.id===s.brokerId));
+    const bcard=(b,i)=>{const st=S.stocks.filter(s=>s.brokerId===b.id),m=st.reduce((s,x)=>s+stockMV(x),0),co=st.reduce((s,x)=>s+stockCost(x),0);
+      return`<div class="card" style="margin-top:12px"><div class="row" style="margin-bottom:10px">
+        <h3 style="margin:0"><a href="javascript:void 0" class="acl" onclick="viewAcct('broker:${b.id}')" title="查看這個證券戶的交割款明細">📈 ${esc(b.name)} <span class="muted" style="font-size:12px">明細 ›</span></a></h3>
+        <span class="tag">${esc(memberName(b.memberId))}</span><span class="muted" style="font-size:13px">交割：${esc(S.accounts.find(a=>a.id===b.settleId)?.name||'未指定')}${b.note?'・'+esc(b.note):''}</span>
+        <span class="sp"></span><span style="font-size:14px">市值 <b>${money(m)}</b> <span class="${m-co>=0?'pos':'neg'}">${money(m-co)}${co?` (${pct((m-co)/co)})`:''}</span></span>
+        ${S.brokers.length>1?`<button class="btn ghost mini mv" title="往上移" ${i?'':'disabled'} onclick="moveRec('brokers','${b.id}',-1)">↑</button><button class="btn ghost mini mv" title="往下移" ${i<S.brokers.length-1?'':'disabled'} onclick="moveRec('brokers','${b.id}',1)">↓</button>`:''}
+        <button class="btn ghost mini" onclick="openForm('brokers','${b.id}')">編輯證券戶</button><button class="btn mini" onclick="openForm('stocks',null,{brokerId:'${b.id}'})">＋ 新增股票</button></div>
+        ${st.length?table('stocks',st):'<div class="empty">這個證券戶還沒有股票。可按「＋ 新增股票」、匯入庫存，或用轉帳「買股票」時填股票代號。</div>'}</div>`};
+    return`<div class="card"><div class="row" style="margin-bottom:10px"><h3 style="margin:0">股票 / ETF</h3><span class="sp"></span>
+      <button class="btn ghost" onclick="openStm('hold')">📈 匯入證券庫存</button><button class="btn ghost" onclick="openStm('trade')">📑 匯入交易明細</button><button class="btn" onclick="openForm('brokers')">＋ 新增證券戶</button></div>
+      <p class="muted" style="margin:0 0 10px">總市值 <b>${money(mv)}</b>・總成本 ${money(c)}・未實現損益 <b class="${mv-c>=0?'pos':'neg'}">${money(mv-c)} (${pct(c?(mv-c)/c:0)})</b>　共 ${S.brokers.length} 個證券戶</p>
       <div class="row" style="margin-bottom:10px;font-size:13px"><button class="btn" ${PX.busy?'disabled':''} onclick="updatePrices(true)">${PX.busy?'⏳ 更新中…':'🔄 更新股價'}</button>
         <span class="muted">${PX.msg&&!PX.busy?PX.msg:pu?`上次更新 ${pu}${S.meta.priceDate?`（${S.meta.priceDate} 收盤價）`:''}`:'連上網即可自動抓最新收盤價（台股、美股）'}</span><span class="sp"></span>
         <label class="row muted" style="gap:4px"><input type="checkbox" ${S.meta.autoPrice!==false?'checked':''} onchange="S.meta.autoPrice=this.checked;save();if(this.checked)updatePrices(false)"> 開啟 App 時自動更新</label></div>
-      <p class="muted" style="margin:0 0 10px;font-size:12px">股價來源 FinMind／證交所，只會送出股票代號。台股代號填數字（例：2330、0050），美股請把幣別設為 USD、代號填英文（例：AAPL）。其他市場請點「編輯」手動輸入。</p>`)},
-  loans(){const T=totals();return section('loans',`<p class="muted">剩餘本金合計 <b>${money(T.loan)}</b>・每月應繳 <b>${money(T.loanPmt)}</b>（以本息平均攤還估算）</p>`)},
+      <p class="muted" style="margin:0;font-size:12px">股價來源 FinMind／證交所，只會送出股票代號。台股代號填數字（例：2330、0050），美股請把幣別設為 USD、代號填英文（例：AAPL）。其他市場請點「編輯」手動輸入。<br>
+      買賣股票：在「記一筆」選轉帳，轉入方選「📈 買股票：某證券戶」（賣股票則轉出方選證券戶），填股票代號和股數，持股會自動更新。</p></div>
+      ${S.brokers.length?S.brokers.map(bcard).join(''):'<div class="card" style="margin-top:12px"><div class="empty">還沒有證券戶。按「＋ 新增證券戶」，例如「富邦證券 敦南」，再把股票加在底下。</div></div>'}
+      ${orphan.length?`<div class="card" style="margin-top:12px"><h3>⚠️ 未指定證券戶的股票</h3><p class="muted" style="font-size:13px">請點「編輯」選擇證券戶。</p>${table('stocks',orphan)}</div>`:''}`},
+  loans(){const T=totals();return section('loans',`<div class="row" style="margin-bottom:10px"><p class="muted" style="margin:0;flex:1">剩餘本金合計 <b>${money(T.loan)}</b>・每月應繳 <b>${money(T.loanPmt)}</b>（以本息平均攤還估算）<br>
+      <span style="font-size:12px">繳貸款請用「轉帳」，轉入方選「🏛️ 繳貸款：某貸款」：已繳期數會加一期、剩餘本金依實際繳款扣減，其中的利息自動計入支出。沒有繳款紀錄的貸款依首次還款日推算。</span></p>
+      <button class="btn ghost" onclick="openTransfer()">⇄ 繳貸款（轉帳）</button></div>`)},
   cards(){const T=totals();return section('cards',`<div class="row" style="margin-bottom:10px"><p class="muted" style="margin:0;flex:1">未繳卡費合計 <b>${money(T.card)}</b>。每期帳單出來後，可直接匯入電子帳單，或手動編輯金額並取消「已繳」。</p>
       <button class="btn ghost" onclick="openImport()">📄 匯入信用卡帳單</button></div>`)},
   insurance(){const T=totals();const by={};S.insurance.forEach(i=>by[memberName(i.memberId)]=(by[memberName(i.memberId)]||0)+(+i.premium||0));
@@ -722,6 +864,8 @@ const VIEWS={
 // 帳戶／信用卡的持有成員（'stock' 等特殊目的地沒有持有人 → null）
 function idOwner(id){id=String(id||'');if(!id||id==='stock')return null;
   if(id.startsWith('card:')){const c=S.cards.find(c=>'card:'+c.id===id);return c?(c.memberId||''):null}
+  if(id.startsWith('loan:')){const l=S.loans.find(c=>'loan:'+c.id===id);return l?(l.memberId||''):null}
+  if(id.startsWith('broker:')){const b=S.brokers.find(c=>'broker:'+c.id===id);return b?(b.memberId||''):null}
   const a=S.accounts.find(a=>a.id===id);return a?(a.memberId||''):null}
 function txTouches(t,m){
   if((t.memberId||'')===m)return true;
@@ -1380,16 +1524,26 @@ function bankFinalize(list){
   }
   return tx.filter(x=>x.amt);
 }
+// 證券交割款要歸到哪個證券戶：說明裡有證券戶名稱 → 交割帳戶是這個帳戶 → 只有一個證券戶
+function stockTarget(desc,acctId){
+  const b=S.brokers.find(b=>desc.includes(b.name.slice(0,2)))||S.brokers.find(b=>b.settleId&&b.settleId===(acctId||STM.accountId))||(S.brokers.length===1?S.brokers[0]:null);
+  return b?'tr:broker:'+b.id:'tr:stock';
+}
 function bankAuto(desc,amt,acctId){
   const other=t=>S.accounts.find(a=>a.type===t&&a.id!==acctId);
   if(amt<0){
     if(/信用卡|卡費|卡款/.test(desc)&&S.cards.length){const c=S.cards.find(c=>desc.includes(c.name.replace(/\s.*$/,'').slice(0,2)))||S.cards[0];return{kind:'tr:card:'+c.id,cat:''}}
     if(/提款|ATM|領現|提現/i.test(desc)&&other('現金'))return{kind:'tr:'+other('現金').id,cat:''};
-    if(/證券|交割|股票|買進/.test(desc))return{kind:'tr:stock',cat:''};
+    if(/證券|交割|股票|買進/.test(desc))return{kind:stockTarget(desc),cat:''};
+    if(/貸款|房貸|車貸|信貸|本息|攤還/.test(desc)&&S.loans.length){   // 繳貸款 → 轉帳到對應貸款（利息自動計入支出）
+      const k=/房貸/.test(desc)?'房貸':/車貸/.test(desc)?'車貸':/信貸/.test(desc)?'信貸':'';
+      const ln=S.loans.find(l=>desc.includes(l.name))||(k&&S.loans.find(l=>l.kind===k))||(S.loans.length===1?S.loans[0]:null);
+      if(ln)return{kind:'tr:loan:'+ln.id,cat:''};
+    }
     return{kind:'expense',cat:/貸款|房貸|車貸|本息|攤還/.test(desc)?'貸款':/保險|保費|人壽/.test(desc)?'保險':/管理費|房租/.test(desc)?'居住':guessCat(desc)};
   }
   if(/股利|股息|配息/.test(desc))return{kind:'income',cat:'股利'};
-  if(/證券|交割|股票|賣出/.test(desc))return{kind:'tr:stock',cat:''};
+  if(/證券|交割|股票|賣出/.test(desc))return{kind:stockTarget(desc),cat:''};
   return{kind:'income',cat:/薪/.test(desc)?'薪資':/利息/.test(desc)?'利息':/獎金|年終/.test(desc)?'獎金':'其他收入'};
 }
 const stockCode=v=>{const m=String(v??'').trim().match(/^([0-9]{4,6}[A-Z]?|[A-Z][A-Z.]{0,5})(?![0-9])\s*(.*)$/i);return m?{code:m[1].toUpperCase(),rest:m[2].trim()}:null};
@@ -1459,10 +1613,18 @@ function openStm(mode){
   const acc=S.accounts.find(a=>a.type!=='定存')||S.accounts[0];
   STM={mode,accountId:STM.accountId&&S.accounts.some(a=>a.id===STM.accountId)?STM.accountId:acc?.id||'',memberId:S.members[0]?.id||'',currency:'TWD',
     cardId:STM.cardId&&S.cards.some(c=>c.id===STM.cardId)?STM.cardId:S.cards[0]?.id||'',
+    brokerId:STM.brokerId&&S.brokers.some(b=>b.id===STM.brokerId)?STM.brokerId:S.brokers[0]?.id||'',
     fixOpening:true,replace:false,settleId:'',recordPL:false,raw:null,hdr:-1,map:{},rows:[],text:'',status:'',src:'',sign:'auto',profile:null,showMap:false};
+  if(mode==='hold'||mode==='trade')stmBroker(STM.brokerId,true);
   renderStm();const d=document.getElementById('stm');if(!d.open)d.showModal();
 }
-function stmMode(m){const keep={accountId:STM.accountId,memberId:STM.memberId,cardId:STM.cardId};openStm(m);Object.assign(STM,keep);renderStm()}
+// 證券匯入：選證券戶 → 持有人、交割帳戶跟著帶入
+function stmBroker(id,quiet){
+  STM.brokerId=id;const b=S.brokers.find(b=>b.id===id);
+  if(b){STM.memberId=b.memberId||'';if(b.settleId)STM.settleId=b.settleId}
+  if(!quiet){if(STM.raw||STM.broker)stmCompute();renderStm()}
+}
+function stmMode(m){const keep={accountId:STM.accountId,cardId:STM.cardId,brokerId:STM.brokerId};openStm(m);Object.assign(STM,keep);if(m==='hold'||m==='trade')stmBroker(STM.brokerId,true);renderStm()}
 
 /* ---- 自行校正：手動欄位對應＋儲存各家格式 ----
    欄位值：0,1,2… = 由左數第幾欄；-2,-3… = 倒數第 1、2… 欄（PDF 有空白欄時，金額、餘額從右邊數比較準）；-1 = 不使用 */
@@ -1531,6 +1693,8 @@ async function stmFile(files){
   renderStm();
 }
 function stmText(text){
+  if(STM.mode==='trade'||STM.mode==='hold'){   // 對帳單上有證券戶名稱（例：富邦）就自動選那個證券戶
+    const head=text.slice(0,3000);const gb=S.brokers.find(b=>b.name.length>=2&&head.includes(b.name.slice(0,2)));if(gb)stmBroker(gb.id,true)}
   STM.text=text;STM.meta=null;STM.profile=null;STM.showMap=false;
   const ls=text.split(/\r?\n/).filter(l=>l.trim());
   const tabby=ls.filter(l=>l.includes('\t')).length>=ls.length/2;
@@ -1604,7 +1768,7 @@ function stmCompute(){
       let cost=parseAmt(g(r,'cost'));const ct=parseAmt(g(r,'costTotal'));if(!(cost>0)&&ct>0)cost=ct/shares;
       let price=parseAmt(g(r,'price'));const mv=parseAmt(g(r,'mv'));if(!(price>0)&&mv>0)price=mv/shares;
       const name=String(g(r,'name')).trim()||sc.rest;
-      const ex=S.stocks.find(s=>s.symbol===sc.code&&s.memberId===STM.memberId);
+      const ex=S.stocks.find(s=>s.symbol===sc.code&&s.brokerId===STM.brokerId);
       rows.push({code:sc.code,name,shares,cost:cost>0?+cost.toFixed(4):'',price:price>0?+price.toFixed(4):'',on:true,ex:!!ex});
     }
   }else if(STM.broker){   // 券商月對帳單文字
@@ -1614,7 +1778,8 @@ function stmCompute(){
       return{...t,code,on:!dup,dup}});
     STM.settle=B.settle.map(s=>{
       const names=[...new Set(B.trades.filter(t=>t.date===s.tdate&&t.sdate===s.sdate&&(t.side==='buy')===(s.amt<0)).map(t=>t.name))];
-      const dup=S.txns.some(t=>t.type==='transfer'&&t.date===s.sdate&&Math.abs(+t.amount-Math.abs(s.amt))<0.5&&(t.accountId==='stock'||t.toAccountId==='stock'));
+      const isStk=id=>id==='stock'||String(id).startsWith('broker:');
+      const dup=S.txns.some(t=>t.type==='transfer'&&t.date===s.sdate&&Math.abs(+t.amount-Math.abs(s.amt))<0.5&&(isStk(t.accountId)||isStk(t.toAccountId)));
       return{...s,desc:`證券交割${s.amt<0?'（買進）':'（賣出）'}${names.length?' '+names.join('、'):''}`,on:!dup,dup}});
   }else{
     for(const r of body){
@@ -1656,7 +1821,8 @@ function stmCommit(){
   }
   if(STM.mode==='bank'&&!STM.accountId)return alert('請先選擇要匯入到哪個帳戶');
   if(STM.mode==='card'&&!S.cards.some(c=>c.id===STM.cardId))return alert('請先選擇要匯入到哪張信用卡');
-  const target=STM.mode==='bank'?S.accounts.find(a=>a.id===STM.accountId)?.name:STM.mode==='card'?S.cards.find(c=>c.id===STM.cardId)?.name:memberName(STM.memberId);
+  if((STM.mode==='hold'||STM.mode==='trade')&&!S.brokers.some(b=>b.id===STM.brokerId))return alert('請先選擇或新增「證券戶」');
+  const target=STM.mode==='bank'?S.accounts.find(a=>a.id===STM.accountId)?.name:STM.mode==='card'?S.cards.find(c=>c.id===STM.cardId)?.name:S.brokers.find(b=>b.id===STM.brokerId)?.name;
   const label=`${{bank:'匯入銀行對帳單',card:'匯入信用卡帳單',hold:'更新證券庫存',trade:'匯入證券交易'}[STM.mode]} ${sel.length||selSettle.length} 筆到「${target||''}」`;
   snapshot(label);let msg='';
   if(STM.mode==='card'){
@@ -1685,19 +1851,19 @@ function stmCommit(){
     curYm=ymOf(sel[sel.length-1].date);tab='txns';
   }else if(STM.mode==='hold'){
     const codes=new Set(sel.map(r=>r.code));let add=0,upd=0,del=0;
-    if(STM.replace){const before=S.stocks.length;S.stocks=S.stocks.filter(s=>!(s.memberId===STM.memberId&&(s.currency||'TWD')===STM.currency&&!codes.has(s.symbol)));del=before-S.stocks.length}
+    if(STM.replace){const before=S.stocks.length;S.stocks=S.stocks.filter(s=>!(s.brokerId===STM.brokerId&&(s.currency||'TWD')===STM.currency&&!codes.has(s.symbol)));del=before-S.stocks.length}
     for(const r of sel){
-      const ex=S.stocks.find(s=>s.symbol===r.code&&s.memberId===STM.memberId);
+      const ex=S.stocks.find(s=>s.symbol===r.code&&s.brokerId===STM.brokerId);
       if(ex){ex.shares=+r.shares;if(r.cost!=='')ex.cost=+r.cost;if(r.price!=='')ex.price=+r.price;if(!ex.name)ex.name=r.name;upd++}
-      else{S.stocks.push({id:uid(),memberId:STM.memberId,symbol:r.code,name:r.name,currency:STM.currency,shares:+r.shares,cost:+(r.cost||r.price||0),price:+(r.price||r.cost||0),dps:''});add++}
+      else{S.stocks.push({id:uid(),brokerId:STM.brokerId,memberId:STM.memberId,symbol:r.code,name:r.name,currency:STM.currency,shares:+r.shares,cost:+(r.cost||r.price||0),price:+(r.price||r.cost||0),dps:''});add++}
     }
     msg=`持股已更新：新增 ${add} 檔、更新 ${upd} 檔${del?`、移除 ${del} 檔`:''}`;tab='stocks';
   }else{
     let pl=0,n=0;S.meta.trades=S.meta.trades||[];
     for(const r of sel){
-      let h=S.stocks.find(s=>s.symbol===r.code&&s.memberId===STM.memberId);
+      let h=S.stocks.find(s=>s.symbol===r.code&&s.brokerId===STM.brokerId);
       if(r.side==='buy'){
-        if(!h){h={id:uid(),memberId:STM.memberId,symbol:r.code,name:r.name,currency:STM.currency,shares:0,cost:0,price:r.price,dps:''};S.stocks.push(h)}
+        if(!h){h={id:uid(),brokerId:STM.brokerId,memberId:STM.memberId,symbol:r.code,name:r.name,currency:STM.currency,shares:0,cost:0,price:r.price,dps:''};S.stocks.push(h)}
         const ns=(+h.shares||0)+r.shares;h.cost=+(((+h.shares||0)*(+h.cost||0)+r.shares*r.price+r.fee)/ns).toFixed(4);h.shares=ns;
       }else if(h){
         const q=Math.min(r.shares,+h.shares||0);const gain=r.price*r.shares-r.fee-r.tax-(+h.cost||0)*r.shares;pl+=gain;
@@ -1710,14 +1876,14 @@ function stmCommit(){
       if(STM.settleId&&!STM.settle){   // 沒有交割資料時，逐筆依成交記交割款
         const amt=r.net??(r.side==='buy'?r.shares*r.price+r.fee:r.shares*r.price-r.fee-r.tax);
         S.txns.push({id:uid(),date:r.date,type:'transfer',category:'轉帳',amount:+amt.toFixed(2),currency:STM.currency,memberId:STM.memberId,cardId:'',toAmount:'',fee:'',
-          accountId:r.side==='buy'?STM.settleId:'stock',toAccountId:r.side==='buy'?'stock':STM.settleId,note:`${r.side==='buy'?'買進':'賣出'} ${r.code} ${r.name} ${r.shares}股`});
+          accountId:r.side==='buy'?STM.settleId:'broker:'+STM.brokerId,toAccountId:r.side==='buy'?'broker:'+STM.brokerId:STM.settleId,note:`${r.side==='buy'?'買進':'賣出'} ${r.code} ${r.name} ${r.shares}股`});
       }
       S.meta.trades.push([r.date,r.code,r.side,r.shares,r.price].join('|'));n++;
     }
     let sn=0,ss=0;
     if(STM.settleId)for(const s of selSettle){   // 交割資料：依交割日記「銀行 ⇄ 股票」轉帳
       S.txns.push({id:uid(),date:s.sdate,type:'transfer',category:'轉帳',amount:Math.abs(s.amt),currency:STM.currency,memberId:STM.memberId,cardId:'',toAmount:'',fee:'',
-        accountId:s.amt<0?STM.settleId:'stock',toAccountId:s.amt<0?'stock':STM.settleId,note:s.desc});sn++;ss+=s.amt}
+        accountId:s.amt<0?STM.settleId:'broker:'+STM.brokerId,toAccountId:s.amt<0?'broker:'+STM.brokerId:STM.settleId,note:s.desc});sn++;ss+=s.amt}
     msg=(n?`已套用 ${n} 筆交易到持股`:'')+(sn?`${n?'\n':''}已記錄 ${sn} 筆交割款（淨額 ${money(ss)}）到「${S.accounts.find(a=>a.id===STM.settleId)?.name||''}」`:'')+`${pl?`\n賣出已實現損益：${money(pl*rate(STM.currency))}${STM.recordPL?'（已記入收支）':''}`:''}`;tab='stocks';
   }
   save();document.getElementById('stm').close();render();alert(msg);showUndoBar(label);
@@ -1735,7 +1901,8 @@ function renderStm(){
   const acct=S.accounts.find(a=>a.id===STM.accountId);const cur=mode==='bank'?acct?.currency:'TWD';
   const kindOpts=r=>(mode==='card'?[['expense',r.amt>0?'退款（沖銷消費）':'消費'],['skip','略過']]:[['expense','支出'],['income','收入'],
     ...S.accounts.filter(a=>a.id!==STM.accountId).map(a=>['tr:'+a.id,(r.amt<0?'轉帳 → ':'轉帳 ← ')+a.name]),
-    ...(r.amt<0?S.cards.map(c=>['tr:card:'+c.id,'💳 繳卡費 '+c.name]):[]),['tr:stock',r.amt<0?'📈 買股票（交割）':'📈 賣股票入帳（交割）'],['skip','略過']])
+    ...(r.amt<0?S.cards.map(c=>['tr:card:'+c.id,'💳 繳卡費 '+c.name]):[]),...(r.amt<0?S.loans.map(l=>['tr:loan:'+l.id,'🏛️ 繳貸款 '+l.name]):[]),
+    ...S.brokers.map(b=>['tr:broker:'+b.id,(r.amt<0?'📈 買股票（交割）':'📈 賣股票入帳（交割）')+'：'+b.name]),...(legacyStock()?[['tr:stock',r.amt<0?'📈 買股票（未指定證券戶）':'📈 賣股票入帳（未指定證券戶）']]:[]),['skip','略過']])
     .map(([v,l])=>`<option value="${v}" ${v===r.kind?'selected':''}>${esc(l)}</option>`).join('');
   const catSel=(r,i)=>r.kind==='expense'||r.kind==='income'?`<select onchange="STM.rows[${i}].cat=this.value">${(r.kind==='income'?INC_CATS:EXP_CATS).map(c=>`<option ${c===r.cat?'selected':''}>${c}</option>`).join('')}</select>`:'';
   const sel=R.filter(r=>r.on);
@@ -1743,7 +1910,8 @@ function renderStm(){
   if(mode==='bank')opts=`<label class="muted">匯入到帳戶 <select onchange="STM.accountId=this.value;${STM.src?'stmCompute();':''}renderStm()">${S.accounts.length?S.accounts.map(a=>`<option value="${a.id}" ${a.id===STM.accountId?'selected':''}>${esc(a.name)}（${esc(memberName(a.memberId))}${(a.currency||'TWD')!=='TWD'?'・'+a.currency:''}）</option>`).join(''):'<option value="">請先到「帳戶」新增帳戶</option>'}</select></label>
       <label class="row"><input type="checkbox" ${STM.fixOpening?'checked':''} onchange="STM.fixOpening=this.checked"> 依對帳單最後餘額校正此帳戶（讓 App 餘額＝銀行餘額）</label>`;
   else if(mode==='card')opts=`<label class="muted">匯入到信用卡 <select onchange="STM.cardId=this.value;${STM.src?'stmCompute();':''}renderStm()">${S.cards.length?S.cards.map(c=>`<option value="${c.id}" ${c.id===STM.cardId?'selected':''}>${esc(c.name)}（${esc(memberName(c.memberId))}）</option>`).join(''):'<option value="">請先到「信用卡」新增卡片</option>'}</select></label>`;
-  else opts=`<label class="muted">持有人 <select onchange="STM.memberId=this.value;stmCompute();renderStm()">${memberOpts(false).map(([v,l])=>`<option value="${v}" ${v===STM.memberId?'selected':''}>${esc(l)}</option>`).join('')}</select></label>
+  else opts=`<label class="muted">證券戶 <select onchange="stmBroker(this.value)">${S.brokers.length?S.brokers.map(b=>`<option value="${b.id}" ${b.id===STM.brokerId?'selected':''}>${esc(brokerLabel(b))}</option>`).join(''):'<option value="">（尚未建立證券戶）</option>'}</select></label>
+      <button type="button" class="btn ghost mini" onclick="openForm('brokers')">＋ 新增證券戶</button>
       <label class="muted">幣別 <select onchange="STM.currency=this.value">${CURRENCIES.map(c=>`<option ${c===STM.currency?'selected':''}>${c}</option>`).join('')}</select></label>`+
       (mode==='hold'?`<label class="row"><input type="checkbox" ${STM.replace?'checked':''} onchange="STM.replace=this.checked"> 以對帳單為準：移除此持有人不在清單上的持股</label>`
       :`<label class="muted">交割帳戶 <select onchange="STM.settleId=this.value;renderStm()"><option value="">（不記錄交割款）</option>${S.accounts.map(a=>`<option value="${a.id}" ${a.id===STM.settleId?'selected':''}>${esc(a.name)}</option>`).join('')}</select></label>
@@ -1752,7 +1920,7 @@ function renderStm(){
   if(isMoney&&(R.length||STM.src)){
     const ins=sel.filter(r=>r.amt>0).reduce((s,r)=>s+r.amt,0),outs=sel.filter(r=>r.amt<0).reduce((s,r)=>s-r.amt,0);
     table=`${R.length?`<div class="row" style="font-size:13px">${mode==='card'?`<span class="tag">消費 ${money(outs)}</span>${ins?`<span class="tag">退款 ${money(ins)}</span>`:''}`
-        :`<span class="tag">存入 ${fmtCur(ins,cur)}</span><span class="tag">支出 ${fmtCur(outs,cur)}</span><span class="muted">繳卡費、提款、證券交割已自動設為「轉帳」，避免重複計算。</span>`}
+        :`<span class="tag">存入 ${fmtCur(ins,cur)}</span><span class="tag">支出 ${fmtCur(outs,cur)}</span><span class="muted">繳卡費、繳貸款、提款、證券交割已自動設為「轉帳」，避免重複計算。</span>`}
         <span class="muted">日期、說明、金額都可以直接修改（負數＝${mode==='card'?'消費':'支出'}）。</span></div>`:''}
       <div class="tbl" style="max-height:44vh;overflow:auto"><table><thead><tr><th><input type="checkbox" ${R.length&&sel.length===R.length?'checked':''} onchange="STM.rows.forEach(r=>r.on=this.checked);renderStm()"></th><th>日期</th><th>說明</th><th>記成</th><th>分類</th><th class="n">金額</th>${mode==='bank'?'<th class="n">餘額</th>':''}</tr></thead><tbody>
       ${R.map((r,i)=>`<tr style="${r.on?'':'opacity:.45'}"><td><input type="checkbox" ${r.on?'checked':''} onchange="STM.rows[${i}].on=this.checked;renderStm()"></td>
@@ -1840,11 +2008,11 @@ function loadSample(){
   const A=(name,memberId,type,opening,currency='TWD')=>{const a={id:uid(),name,memberId,type,opening,currency};s.accounts.push(a);return a.id};
   const a1=A('薪轉帳戶',me,'活存',180000),a2=A('太太薪轉',wife,'活存',150000),a3=A('家用帳戶','', '活存',60000),a4=A('定存',me,'定存',300000),a5=A('小孩教育金',kid,'活存',120000);
   const a6=A('美元帳戶',me,'外幣',2000,'USD');
+  const L1=uid(),L2=uid(),B1=uid(),B2=uid(),B3=uid(),B4=uid();
   const base=ymOf(todayStr());const tx=(ym,d,type,amount,category,memberId,accountId,note='')=>s.txns.push({id:uid(),date:`${ym}-${String(d).padStart(2,'0')}`,type,amount,category,memberId,accountId,note});
   const rnd=(a,b)=>Math.round((a+Math.random()*(b-a))/10)*10;
   for(let i=5;i>=0;i--){const ym=shiftYm(base,-i);const lastDay=i===0?Math.min(28,new Date().getDate()):28;
     tx(ym,5,'income',68000,'薪資',me,a1,'公司薪資');tx(ym,5,'income',52000,'薪資',wife,a2,'公司薪資');
-    tx(ym,Math.min(10,lastDay),'expense',30200,'貸款',me,a1,'房貸');tx(ym,Math.min(10,lastDay),'expense',8800,'貸款',wife,a2,'車貸');
     tx(ym,Math.min(12,lastDay),'expense',rnd(2200,3200),'水電瓦斯','',a3);tx(ym,Math.min(15,lastDay),'expense',1998,'通訊網路','',a3);
     tx(ym,Math.min(3,lastDay),'expense',12000,'教育',kid,a3,'幼兒園');tx(ym,Math.min(20,lastDay),'expense',rnd(1500,3500),'育兒',kid,a3,'尿布奶粉');
     tx(ym,Math.min(8,lastDay),'expense',10000,'孝親',me,a1,'給爸媽');
@@ -1854,21 +2022,24 @@ function loadSample(){
     if(i===2)tx(ym,Math.min(16,lastDay),'expense',36000,'旅遊','',a3,'家庭旅遊');
     if(i===0)tx(ym,Math.min(9,lastDay),'expense',6800,'醫療',kid,a3,'看牙');
     if(ym.endsWith('-01')||ym.endsWith('-02'))tx(ym,Math.min(20,lastDay),'income',120000,'獎金',me,a1,'年終');
-    tx(ym,Math.min(28,lastDay),'expense',10000,'其他',me,a1,'證券定期定額');
     tx(ym,Math.min(26,lastDay),'expense',5000,'教育',kid,a5,'才藝課');
     const tr=(d,from,to,amount,note,extra={})=>s.txns.push({id:uid(),date:`${ym}-${pad2(d)}`,type:'transfer',amount,accountId:from,toAccountId:to,category:'轉帳',currency:'TWD',memberId:'',note,...extra});
     tr(Math.min(6,lastDay),a1,a3,15000,'每月家用');tr(Math.min(6,lastDay),a2,a3,20000,'每月家用');tr(Math.min(7,lastDay),a1,a5,3000,'教育金');
+    tr(Math.min(10,lastDay),a1,'loan:'+L1,30200,'房貸');tr(Math.min(10,lastDay),a2,'loan:'+L2,8800,'車貸');
+    tr(Math.min(28,lastDay),a1,'broker:'+B1,10000,'定期定額 0050');
   }
   s.txns.push({id:uid(),date:`${shiftYm(base,-1)}-15`,type:'transfer',amount:32100,accountId:a1,toAccountId:a6,toAmount:1000,fee:0,category:'轉帳',currency:'TWD',memberId:me,note:'換美金'});
   s.txns.push({id:uid(),date:`${shiftYm(base,-1)}-20`,type:'expense',amount:89,currency:'USD',rate:32.1,category:'娛樂',memberId:me,accountId:a6,cardId:'',note:'Nintendo eShop'});
-  s.stocks=[{id:uid(),memberId:me,symbol:'2330',name:'台積電',shares:300,cost:620,price:1050,dps:18},
-    {id:uid(),memberId:me,symbol:'0050',name:'元大台灣50',shares:2000,cost:42,price:56,dps:1.6},
-    {id:uid(),memberId:wife,symbol:'0056',name:'元大高股息',shares:3000,cost:34,price:36.5,dps:2.2},
-    {id:uid(),memberId:kid,symbol:'006208',name:'富邦台50',shares:800,cost:95,price:118,dps:4},
-    {id:uid(),memberId:me,symbol:'VOO',name:'Vanguard S&P 500',currency:'USD',shares:10,cost:480,price:560,dps:6.8}];
+  s.brokers=[{id:B1,name:'富邦證券 敦南',memberId:me,settleId:a1,note:''},{id:B2,name:'國泰證券（複委託）',memberId:me,settleId:a6,note:'美股'},
+    {id:B3,name:'元大證券',memberId:wife,settleId:a2,note:''},{id:B4,name:'永豐金證券',memberId:kid,settleId:a5,note:''}];
+  s.stocks=[{id:uid(),brokerId:B1,memberId:me,symbol:'2330',name:'台積電',shares:300,cost:620,price:1050,dps:18},
+    {id:uid(),brokerId:B1,memberId:me,symbol:'0050',name:'元大台灣50',shares:2000,cost:42,price:56,dps:1.6},
+    {id:uid(),brokerId:B3,memberId:wife,symbol:'0056',name:'元大高股息',shares:3000,cost:34,price:36.5,dps:2.2},
+    {id:uid(),brokerId:B4,memberId:kid,symbol:'006208',name:'富邦台50',shares:800,cost:95,price:118,dps:4},
+    {id:uid(),brokerId:B2,memberId:me,symbol:'VOO',name:'Vanguard S&P 500',currency:'USD',shares:10,cost:480,price:560,dps:6.8}];
   s.assets=[{id:uid(),name:'自住房屋',kind:'不動產',memberId:me,value:12500000},{id:uid(),name:'家用車',kind:'汽車',memberId:wife,value:520000}];
-  s.loans=[{id:uid(),name:'自住房貸',kind:'房貸',memberId:me,principal:8000000,rate:2.185,years:30,start:'2021-04-10'},
-    {id:uid(),name:'汽車貸款',kind:'車貸',memberId:wife,principal:450000,rate:3.5,years:5,start:'2024-06-10'}];
+  s.loans=[{id:L1,name:'自住房貸',kind:'房貸',memberId:me,principal:8000000,rate:2.185,years:30,start:'2021-04-10'},
+    {id:L2,name:'汽車貸款',kind:'車貸',memberId:wife,principal:450000,rate:3.5,years:5,start:'2024-06-10'}];
   s.cards=[{id:uid(),name:'國泰 CUBE 卡',memberId:me,limit:150000,bill:18650,dueDay:((new Date().getDate()+3-1)%28)+1,paid:false},
     {id:uid(),name:'台新 Richart 卡',memberId:wife,limit:100000,bill:9420,dueDay:24,paid:true}];
   s.insurance=[{id:uid(),name:'定期壽險',company:'台灣人壽',memberId:me,kind:'壽險',premium:9800,coverage:5000000,payMonth:3,end:'2046-03-01'},
@@ -1881,7 +2052,7 @@ function loadSample(){
 }
 
 function render(){
-  updUndoBtn();
+  LC.clear();updUndoBtn();
   const ms=new Set(S.txns.map(t=>ymOf(t.date)));ms.add(ymOf(todayStr()));ms.add(curYm);
   const sel=document.getElementById('monthSel');
   sel.innerHTML=[...ms].sort().reverse().map(m=>`<option ${m===curYm?'selected':''}>${m}</option>`).join('');
